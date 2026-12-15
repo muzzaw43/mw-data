@@ -1,5 +1,6 @@
 """Self-test: turn the live slim file back into MTGJSON-style atomic cards, rebuild it, and require an exact match.
-Also checks the legality rules on a few hand-made cards."""
+Also checks the legality rules and the "sets" field (dedupe, order, per face) on a few hand-made cards.
+While the live file has no "sets" yet (before the first publish with set codes), "sets" is ignored in the comparison."""
 import json
 import sys
 
@@ -17,6 +18,8 @@ def to_atomic(slim):
             a["colors"] = [x for x in f.get("colors", "").split(", ") if x]
             if f.get("keywords"):
                 a["keywords"] = f["keywords"].split(", ")
+            if "sets" in f:
+                a["printings"] = list(f["sets"])
             a["legalities"] = {"commander": "Legal" if f["commanderLegal"] else "Banned"}
             out.append(a)
         data[name] = out
@@ -25,7 +28,14 @@ def to_atomic(slim):
 
 def main(path):
     old = json.load(open(path, encoding="utf-8"))
+    # set_dates=None keeps the source order, so a file that already has "sets" must round-trip exactly
     new = B.build(to_atomic(old))
+    has_sets = any("sets" in f for fs in old.values() for f in fs)
+    if not has_sets:
+        print("live file has no sets field yet: ignoring sets in the comparison")
+        for fs in new.values():
+            for f in fs:
+                f.pop("sets", None)
     bad = [n for n in old if new.get(n) != old[n]]
     print(f"round trip: {len(old)} cards, {len(bad)} differ")
     for n in bad[:5]:
@@ -37,6 +47,17 @@ def main(path):
         got = B.build(card(lg))["X"][0]["commanderLegal"]
         assert got == want, (lg, got, want)
     print("legality rules ok")
+    # sets field: unique, oldest to newest, ties/unknown alphabetical, every face, other fields and key order untouched
+    mk = lambda pr: {"data": {"Y": [{"layout": "transform", "faceName": "Y1", "side": "a", "manaValue": 2, "type": "Creature", "printings": pr, "legalities": {"commander": "Legal"}},
+                                       {"layout": "transform", "faceName": "Y2", "side": "b", "manaValue": 2, "type": "Land", "printings": pr, "legalities": {"commander": "Legal"}}]}}
+    dates = {"AAA": "2000-01-01", "ZZZ": "1993-08-05", "MMM": "2000-01-01"}
+    got = B.build(mk(["MMM", "ZZZ", "AAA", "MMM", "QQQ", "BBB"]), dates)["Y"]
+    assert [f["sets"] for f in got] == [["ZZZ", "AAA", "MMM", "BBB", "QQQ"]] * 2, [f["sets"] for f in got]
+    assert B.build(mk(["MMM", "ZZZ", "AAA"]), {})["Y"][0]["sets"] == ["AAA", "MMM", "ZZZ"]
+    assert B.build(mk(["MMM", "ZZZ", "MMM"]))["Y"][0]["sets"] == ["MMM", "ZZZ"]
+    assert B.build(mk(None), dates)["Y"][0]["sets"] == []
+    assert list(got[0].keys())[-2:] == ["commanderLegal", "sets"], list(got[0].keys())
+    print("sets rules ok")
     return 1 if bad else 0
 
 
