@@ -6,6 +6,7 @@ Usage:
   python build_slim.py --source AtomicCards.json.gz --existing mtg_cards_slim.json ...
 
 Output format matches the existing file exactly: {"Card Name": [face, ...]}, compact JSON, no trailing newline.
+Each face also ends with "sets": [set codes, unique, oldest to newest] taken from MTGJSON "printings" (dates from SetList.json).
 """
 import argparse
 import gzip
@@ -18,6 +19,7 @@ import urllib.request
 
 SRC = "https://mtgjson.com/api/v5/AtomicCards.json.gz"
 META = "https://mtgjson.com/api/v5/Meta.json"
+SETLIST = "https://mtgjson.com/api/v5/SetList.json"
 UA = "mw-data-updater (github.com/muzzaw43/mw-data)"
 
 
@@ -53,8 +55,27 @@ def join(v):
     return str(v)
 
 
-def slim_face(f, name):
-    """One MTGJSON atomic face -> one slim face (same keys/order as the existing file)."""
+def order_sets(codes, set_dates):
+    """Unique set codes, oldest to newest.
+    set_dates maps code -> release date (YYYY-MM-DD); ties and unknown codes sort alphabetically (unknown last).
+    set_dates=None keeps the source order (used by the round-trip test); {} gives plain alphabetical."""
+    uniq = list(dict.fromkeys(str(c) for c in (codes or []) if c))
+    if set_dates is None:
+        return uniq
+    return sorted(uniq, key=lambda c: (c not in set_dates, set_dates.get(c, ""), c))
+
+
+def load_set_dates(src):
+    """SetList.json (URL or file) -> {code: releaseDate}."""
+    raw = fetch(src) if src.startswith("http") else open(src, "rb").read()
+    if raw[:2] == b"\x1f\x8b":
+        raw = gzip.decompress(raw)
+    j = json.loads(raw.decode("utf-8"))
+    return {s["code"]: s.get("releaseDate", "") for s in (j["data"] if "data" in j else j)}
+
+
+def slim_face(f, name, set_dates=None):
+    """One MTGJSON atomic face -> one slim face (same keys/order as the existing file, then the added "sets")."""
     out = {"name": name}
     if f.get("faceName"):
         out["faceName"] = f["faceName"]
@@ -83,15 +104,17 @@ def slim_face(f, name):
         out["keywords"] = kw
     # Card-level Commander legality: only the status "Legal" counts (Banned / Not Legal / missing = not legal).
     out["commanderLegal"] = (f.get("legalities") or {}).get("commander") == "Legal"
+    # Added field: every set code the card was printed in (MTGJSON "printings"), unique, oldest to newest.
+    out["sets"] = order_sets(f.get("printings"), set_dates)
     return out
 
 
-def build(atomic):
+def build(atomic, set_dates=None):
     data = atomic["data"] if "data" in atomic else atomic
     out = {}
     for name in sorted(data):
         faces = data[name]
-        out[name] = [slim_face(f, name) for f in faces]
+        out[name] = [slim_face(f, name, set_dates) for f in faces]
     return out
 
 
@@ -105,7 +128,42 @@ def is_legal(faces):
     return all(f.get("commanderLegal") is not False for f in faces)
 
 
-def summary(new, old, meta, watch):
+def sets_section(new, old, size_new, size_old, dated):
+    """Report on the added "sets" field: coverage, size, spot checks, empties."""
+    faces = [f for fs in new.values() for f in fs]
+    L = ["", "## Set codes (new `sets` field)"]
+    L.append(f"Order: {'oldest to newest (SetList.json release dates)' if dated else 'ALPHABETICAL (SetList.json not available)'}")
+    with_sets = sum(1 for fs in new.values() if any(f.get("sets") for f in fs))
+    L.append(f"Cards with at least one set code: **{with_sets}** of {len(new)}; faces with sets: {sum(1 for f in faces if f.get('sets'))} of {len(faces)}")
+    L.append(f"Distinct set codes used: {len({c for f in faces for c in f.get('sets', [])})}; total codes written: {sum(len(f.get('sets', [])) for f in faces)}")
+    empty = sorted(n for n, fs in new.items() if any(not f.get("sets") for f in fs))
+    L.append(f"Cards with an empty `sets` on any face: **{len(empty)}**" + (" - first 25: " + ", ".join(empty[:25]) if empty else ""))
+    if size_old:
+        pct = (size_new - size_old) / size_old * 100
+        L.append(f"File size: **{size_new / 1e6:.2f} MB** (live file {size_old / 1e6:.2f} MB, {pct:+.1f}%)" + ("  - MORE THAN 40% BIGGER, see slimming options below" if pct > 40 else ""))
+    else:
+        L.append(f"File size: {size_new / 1e6:.2f} MB")
+    by = {n: max(len(f.get("sets", [])) for f in fs) for n, fs in new.items()}
+    L += ["", "Most printings: " + ", ".join(f"{n} ({c})" for n, c in sorted(by.items(), key=lambda x: (-x[1], x[0]))[:10])]
+    fold = {n.casefold(): n for n in new}
+    checks = [("Kurn, Son of Mogh", "TRC"), ("Cha'DIch Investigator", "TRK")]
+    L += ["", "Spot checks:"]
+    for nm, code in checks:
+        n = fold.get(nm.casefold())
+        got = new[n][0].get("sets", []) if n else None
+        L.append(f"- {nm}: " + ("NOT IN FILE" if got is None else f"{'OK' if code in got else 'MISSING ' + code} - {', '.join(got)}"))
+    n = fold.get("sol ring")
+    got = new[n][0].get("sets", []) if n else []
+    L.append(f"- Sol Ring: {len(got)} sets" + (" (OK, many)" if len(got) >= 30 else " (FEWER THAN 30 - CHECK)") + (f"; first 5: {', '.join(got[:5])}; last 5: {', '.join(got[-5:])}" if got else ""))
+    # slimming candidates: what basics / many-printing cards cost
+    def cost(fs):
+        return sum(len(json.dumps(f.get("sets", []), separators=(",", ":"))) - 2 for f in fs)
+    basics = [n for n in new if n in ("Plains", "Island", "Swamp", "Mountain", "Forest", "Wastes") or n.startswith("Snow-Covered ")]
+    L.append(f"- Size of the `sets` data on basic lands ({len(basics)} cards): {sum(cost(new[n]) for n in basics) / 1e3:.1f} KB; on the 100 cards with most printings: {sum(sorted((cost(fs) for fs in new.values()), reverse=True)[:100]) / 1e3:.1f} KB; total `sets` data: {sum(cost(fs) for fs in new.values()) / 1e6:.2f} MB")
+    return L
+
+
+def summary(new, old, meta, watch, size_new=None, size_old=None, dated=True):
     L = ["# Card database update (staged, not live yet)", ""]
     if meta:
         L.append(f"Source: MTGJSON AtomicCards, build {meta.get('date', '?')} (version {meta.get('version', '?')}).")
@@ -133,6 +191,8 @@ def summary(new, old, meta, watch):
         L += ["", "## Rules text changed (first 25)"] + [f"- {n}" for n in text_changed[:25]]
     else:
         L += ["", "## Watch list"] + [f"- {w}: {'in new file' if w in new else 'NOT in new file'}" for w in watch]
+    if size_new:
+        L += sets_section(new, old, size_new, size_old, dated)
     return "\n".join(L) + "\n"
 
 
@@ -147,8 +207,9 @@ def sanity(new, old):
         problems.append("Sol Ring flagged not legal")
     if old is not None and not (0.9 * len(old) <= len(new) <= 1.2 * len(old)):
         problems.append(f"card count {len(new)} is far from the live file's {len(old)}")
-    for n in ("Talisman of Progress", "Annul", "Dark Ritual"):
-        pass
+    nosets = sum(1 for fs in new.values() if not any(f.get("sets") for f in fs))
+    if nosets > 0.02 * len(new):
+        problems.append(f"{nosets} cards have no set codes (MTGJSON printings missing?)")
     return problems
 
 
@@ -159,6 +220,7 @@ def main():
     ap.add_argument("--summary", default="staging/SUMMARY.md")
     ap.add_argument("--existing", default="mtg_cards_slim.json")
     ap.add_argument("--watch", default="watch.txt")
+    ap.add_argument("--setlist", default=SETLIST, help="SetList.json (URL or file) for release-date ordering of the set codes")
     ap.add_argument("--force", action="store_true", help="write the output even if the sanity checks fail")
     a = ap.parse_args()
 
@@ -171,7 +233,12 @@ def main():
     atomic = load_source(a.source)
     if meta is None and isinstance(atomic, dict) and "meta" in atomic:
         meta = atomic["meta"]
-    new = build(atomic)
+    try:
+        set_dates = load_set_dates(a.setlist)
+    except Exception as e:  # noqa: BLE001
+        print("warning: no SetList.json, set codes will be alphabetical:", e, file=sys.stderr)
+        set_dates = {}
+    new = build(atomic, set_dates)
     old = None
     if a.existing and os.path.exists(a.existing):
         with open(a.existing, encoding="utf-8") as f:
@@ -180,7 +247,9 @@ def main():
     if a.watch and os.path.exists(a.watch):
         watch = [l.strip() for l in open(a.watch, encoding="utf-8") if l.strip() and not l.startswith("#")]
     problems = sanity(new, old)
-    text = summary(new, old, meta, watch)
+    size_new = len(json.dumps(new, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    size_old = os.path.getsize(a.existing) if a.existing and os.path.exists(a.existing) else None
+    text = summary(new, old, meta, watch, size_new, size_old, dated=bool(set_dates))
     if problems:
         text = "# BUILD NOT STAGED\n\n" + "\n".join(f"- {p}" for p in problems) + "\n\n" + text
     os.makedirs(os.path.dirname(os.path.abspath(a.summary)), exist_ok=True)
